@@ -1,5 +1,5 @@
 
-name: GanadoSalud AI - MLOps CI
+name: GanadoSalud AI - MLOps CI/CD
 
 # ==================================================
 # 1. ACTIVACION DEL PIPELINE
@@ -26,11 +26,15 @@ permissions:
 jobs:
   continuous-integration:
 
-    name: Validacion, entrenamiento y construccion
+    name: Validacion, entrenamiento, construccion y publicacion
 
     runs-on: ubuntu-latest
 
     timeout-minutes: 30
+
+    permissions:
+      contents: read
+      packages: write
 
     env:
       SIMULAR_LATENCIA: "false"
@@ -45,6 +49,8 @@ jobs:
 
       - name: Descargar codigo fuente
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # ============================================
       # 4. CONFIGURAR PYTHON
@@ -196,6 +202,9 @@ jobs:
       - name: Construir imagen del backend
         run: |
           docker build \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.title=GanadoSalud AI Backend" \
             -t ganadosalud-backend:${{ github.sha }} \
             backend/
 
@@ -243,7 +252,159 @@ jobs:
           test "$LOCAL_HASH" = "$DOCKER_HASH"
 
       # ============================================
-      # 15. LIMPIEZA
+      # 15. CONFIGURAR PUBLICACION EN GHCR
+      # ============================================
+
+      - name: Configurar nombre de imagen
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}-backend"
+
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+          echo "Repositorio de imagen: $IMAGE"
+          echo "Version de imagen: $GITHUB_SHA"
+
+      # ============================================
+      # 16. AUTENTICACION EN GHCR
+      # ============================================
+
+      - name: Autenticar en GitHub Container Registry
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io \
+            -u "$GITHUB_ACTOR" \
+            --password-stdin
+
+      # ============================================
+      # 17. PUBLICAR IMAGEN VERSIONADA
+      # ============================================
+
+      - name: Publicar imagen versionada
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          docker tag \
+            "ganadosalud-backend:$GITHUB_SHA" \
+            "$IMAGE:$GITHUB_SHA"
+
+          docker push "$IMAGE:$GITHUB_SHA"
+
+          echo "Imagen publicada correctamente"
+          echo "$IMAGE:$GITHUB_SHA"
+
+      # ============================================
+      # 18. OBTENER DIGEST DE LA IMAGEN
+      # ============================================
+
+      - name: Obtener digest de imagen publicada
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          IMAGE_REF=$(docker image inspect \
+            --format='{{range .RepoDigests}}{{println .}}{{end}}' \
+            "$IMAGE:$GITHUB_SHA" | \
+            grep -F "$IMAGE@sha256:" | head -n 1)
+
+          if [[ ! "$IMAGE_REF" =~ @sha256:[a-f0-9]{64}$ ]]; then
+            echo "No fue posible obtener un digest valido"
+            exit 1
+          fi
+
+          echo "Imagen publicada: $IMAGE_REF"
+
+          mkdir -p release
+
+          printf '%s\n' "$IMAGE_REF" > release/image.txt
+
+          echo "IMAGE_REF=$IMAGE_REF" >> "$GITHUB_ENV"
+
+          echo "Referencia de despliegue generada correctamente"
+
+      # ============================================
+      # 19. GENERAR METADATOS DEL DESPLIEGUE
+      # ============================================
+
+      - name: Generar metadatos de la imagen
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          metrics = json.loads(
+              Path("backend/metrics.json").read_text()
+          )
+
+          release = {
+              "proyecto": "GanadoSalud AI",
+              "servicio": "backend",
+              "imagen": os.environ["IMAGE"],
+              "imagen_referencia": os.environ["IMAGE_REF"],
+              "git_commit": os.environ["GITHUB_SHA"],
+              "github_run_id": os.environ["GITHUB_RUN_ID"],
+              "github_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "version_modelo": metrics.get("version_modelo"),
+              "mlflow_run_id": metrics.get("mlflow_run_id"),
+              "dataset_sha256": metrics.get("dataset_sha256"),
+              "model_sha256": metrics.get("model_sha256"),
+              "accuracy": metrics.get("accuracy"),
+              "balanced_accuracy": metrics.get("balanced_accuracy"),
+              "entorno": "simulacion_academica"
+          }
+
+          Path("release/release.json").write_text(
+              json.dumps(release, indent=4, ensure_ascii=False)
+          )
+
+          print(json.dumps(release, indent=4, ensure_ascii=False))
+          PY
+
+      # ============================================
+      # 20. GUARDAR ARTEFACTOS DE DESPLIEGUE
+      # ============================================
+
+      - name: Guardar referencia de despliegue
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release/
+          retention-days: 30
+          if-no-files-found: error
+
+      # ============================================
+      # 21. RESUMEN DE PUBLICACION
+      # ============================================
+
+      - name: Generar resumen de publicacion
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          {
+            echo "## GanadoSalud AI - Publicacion Docker"
+            echo ""
+            echo "| Indicador | Resultado |"
+            echo "|---|---|"
+            echo "| Estado | Imagen publicada correctamente |"
+            echo "| Repositorio | $IMAGE |"
+            echo "| Commit | $GITHUB_SHA |"
+            echo "| Ejecucion | $GITHUB_RUN_ID |"
+            echo "| Arquitectura | linux/amd64 |"
+            echo "| Pruebas automatizadas | Aprobadas |"
+            echo "| Cobertura minima | 70% |"
+            echo "| Integridad del modelo | Verificada |"
+            echo "| Entorno | Simulacion academica |"
+            echo ""
+            echo "### Referencia inmutable de la imagen"
+            echo ""
+            echo '```text'
+            cat release/image.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ============================================
+      # 22. LIMPIEZA
       # ============================================
 
       - name: Consultar logs del contenedor
@@ -255,3 +416,8 @@ jobs:
         if: always()
         run: |
           docker rm -f ganadosalud-ci || true
+
+      - name: Cerrar sesion de GHCR
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          docker logout ghcr.io
