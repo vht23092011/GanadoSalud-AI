@@ -6,7 +6,7 @@ services:
   backend:
     build: !reset null
 
-    image: ghcr.io/vht23092011/ganadosalud-ai-backend@sha256:4951be5e369f7e5b4011bb48c0bd6761cddea8158e251d71bc5b725beed399b3
+    image: ghcr.io/vht23092011/ganadosalud-ai-backend@sha256:b848a3e36899c6fa30ab32d45bdc814bcca228df609c7563f6a5cd31f8218437
 
     platform: linux/amd64
 
