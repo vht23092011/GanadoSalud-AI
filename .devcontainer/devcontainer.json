@@ -1,11 +1,8 @@
+
 {
     "name": "GanadoSalud AI - MLOps y GitOps",
 
-    "image": "mcr.microsoft.com/devcontainers/universal:2",
-
-    "features": {
-        "ghcr.io/devcontainers/features/docker-in-docker:2": {}
-    },
+    "image": "mcr.microsoft.com/devcontainers/universal:linux",
 
     "hostRequirements": {
         "cpus": 2,
@@ -14,7 +11,12 @@
     },
 
     "forwardPorts": [
-        3000
+        3000,
+        8000,
+        5001,
+        9090,
+        3001,
+        9093
     ],
 
     "portsAttributes": {
@@ -24,28 +26,24 @@
         },
         "8000": {
             "label": "FastAPI - Backend",
-            "onAutoForward": "ignore"
+            "onAutoForward": "silent"
         },
         "5001": {
             "label": "MLflow",
-            "onAutoForward": "ignore"
+            "onAutoForward": "silent"
         },
         "9090": {
             "label": "Prometheus",
-            "onAutoForward": "ignore"
+            "onAutoForward": "silent"
         },
         "3001": {
             "label": "Grafana",
-            "onAutoForward": "ignore"
+            "onAutoForward": "silent"
         },
         "9093": {
             "label": "Alertmanager",
-            "onAutoForward": "ignore"
+            "onAutoForward": "silent"
         }
-    },
-
-    "otherPortsAttributes": {
-        "onAutoForward": "ignore"
     },
 
     "customizations": {
