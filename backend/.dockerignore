@@ -1,6 +1,36 @@
+
+# Python
 __pycache__/
+*.pyc
 .pytest_cache/
 .venv/
+venv/
+
+# Git
+.git/
+
+# Variables de entorno
+.env
+.env.*
+
+# Pruebas
 tests/
+reports/
+.coverage
+.coverage.*
+
+# MLflow
+mlruns/
+mlartifacts/
+mlflow.db
+mlflow.db-wal
+mlflow.db-shm
+mlflow.db-journal
+
+# Archivos innecesarios para inferencia
+dataset.csv
+train.py
 metrics.json
-app/model.joblib
+
+# Sistema operativo
+.DS_Store

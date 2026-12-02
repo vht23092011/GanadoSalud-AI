@@ -1,0 +1,257 @@
+
+name: GanadoSalud AI - MLOps CI
+
+# ==================================================
+# 1. ACTIVACION DEL PIPELINE
+# ==================================================
+
+on:
+  push:
+    branches:
+      - main
+
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# ==================================================
+# 2. INTEGRACION CONTINUA
+# ==================================================
+
+jobs:
+  continuous-integration:
+
+    name: Validacion, entrenamiento y construccion
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 30
+
+    env:
+      SIMULAR_LATENCIA: "false"
+      SIMULAR_ERROR_500: "false"
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+
+      # ============================================
+      # 3. DESCARGAR REPOSITORIO
+      # ============================================
+
+      - name: Descargar codigo fuente
+        uses: actions/checkout@v4
+
+      # ============================================
+      # 4. CONFIGURAR PYTHON
+      # ============================================
+
+      - name: Configurar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      # ============================================
+      # 5. INSTALAR DEPENDENCIAS
+      # ============================================
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r backend/requirements.txt
+          python -m pip check
+
+      # ============================================
+      # 6. ANALISIS ESTATICO
+      # ============================================
+
+      - name: Validar sintaxis y errores de codigo
+        run: |
+          python -m ruff check backend/app backend/tests backend/train.py \
+            --select E9,F63,F7,F82
+
+          python -m compileall -q backend/app backend/train.py
+
+      # ============================================
+      # 7. VALIDACION DE DATOS
+      # ============================================
+
+      - name: Ejecutar pruebas de calidad de datos
+        working-directory: backend
+        run: |
+          python -m pytest tests/test_data.py -v
+
+      # ============================================
+      # 8. ENTRENAMIENTO MLOPS
+      # ============================================
+
+      - name: Entrenar y versionar modelo con MLflow
+        working-directory: backend
+        run: |
+          export MLFLOW_TRACKING_URI="sqlite:///$PWD/mlflow.db"
+          export MLFLOW_REGISTRY_URI="$MLFLOW_TRACKING_URI"
+
+          python train.py
+
+          test -s app/model.joblib
+          test -s metrics.json
+
+      # ============================================
+      # 9. PRUEBAS AUTOMATIZADAS
+      # ============================================
+
+      - name: Ejecutar pruebas y validar cobertura
+        working-directory: backend
+        run: |
+          python -m pytest tests/ -v \
+            --cov=app \
+            --cov-report=term-missing \
+            --cov-report=html:reports/coverage \
+            --cov-report=xml:reports/coverage.xml \
+            --cov-fail-under=70 \
+            --junitxml=reports/test-results.xml
+
+      # ============================================
+      # 10. PUBLICAR REPORTES
+      # ============================================
+
+      - name: Guardar reportes de pruebas
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reportes-pruebas-${{ github.run_id }}-${{ github.run_attempt }}
+          path: backend/reports/
+          retention-days: 30
+          if-no-files-found: warn
+
+      # ============================================
+      # 11. VALIDAR INTEGRIDAD DEL MODELO
+      # ============================================
+
+      - name: Verificar integridad SHA-256
+        working-directory: backend
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          model = Path("app/model.joblib")
+
+          with open(model, "rb") as file:
+              actual = hashlib.file_digest(file, "sha256").hexdigest()
+
+          metrics = json.loads(
+              Path("metrics.json").read_text()
+          )
+
+          expected = metrics["model_sha256"]
+
+          print("SHA-256 esperado:", expected)
+          print("SHA-256 obtenido:", actual)
+
+          if actual != expected:
+              raise SystemExit("Error de integridad del modelo")
+
+          print("Integridad del modelo: CORRECTA")
+          PY
+
+      # ============================================
+      # 12. VERSIONAMIENTO DE ARTEFACTOS
+      # ============================================
+
+      - name: Guardar modelo y metricas
+        uses: actions/upload-artifact@v4
+        with:
+          name: modelo-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            backend/app/model.joblib
+            backend/metrics.json
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Guardar historial de MLflow
+        uses: actions/upload-artifact@v4
+        with:
+          name: mlflow-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            backend/mlflow.db
+            backend/mlruns/
+            backend/mlartifacts/
+            mlruns/
+            mlartifacts/
+          retention-days: 30
+          if-no-files-found: error
+
+      # ============================================
+      # 13. CONSTRUCCION DOCKER
+      # ============================================
+
+      - name: Construir imagen del backend
+        run: |
+          docker build \
+            -t ganadosalud-backend:${{ github.sha }} \
+            backend/
+
+      # ============================================
+      # 14. VALIDACION DEL CONTENEDOR
+      # ============================================
+
+      - name: Ejecutar contenedor de prueba
+        run: |
+          docker run -d \
+            --name ganadosalud-ci \
+            -p 127.0.0.1:8000:8000 \
+            -e SIMULAR_LATENCIA=false \
+            -e SIMULAR_ERROR_500=false \
+            ganadosalud-backend:${{ github.sha }}
+
+      - name: Validar disponibilidad de la API
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8000/health \
+              -o health.json; then
+
+              if python -c 'import json; d=json.load(open("health.json")); assert d["status"] == "ok" and d["modelo_cargado"] is True'; then
+                cat health.json
+                exit 0
+              fi
+            fi
+
+            sleep 2
+          done
+
+          echo "El backend no esta disponible"
+          exit 1
+
+      - name: Verificar modelo dentro de Docker
+        run: |
+          LOCAL_HASH=$(sha256sum backend/app/model.joblib | awk '{print $1}')
+
+          DOCKER_HASH=$(docker exec ganadosalud-ci \
+            sha256sum /app/app/model.joblib | awk '{print $1}')
+
+          echo "Modelo local: $LOCAL_HASH"
+          echo "Modelo Docker: $DOCKER_HASH"
+
+          test "$LOCAL_HASH" = "$DOCKER_HASH"
+
+      # ============================================
+      # 15. LIMPIEZA
+      # ============================================
+
+      - name: Consultar logs del contenedor
+        if: always()
+        run: |
+          docker logs ganadosalud-ci || true
+
+      - name: Eliminar contenedor de prueba
+        if: always()
+        run: |
+          docker rm -f ganadosalud-ci || true

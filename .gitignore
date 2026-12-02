@@ -1,7 +1,55 @@
+
+# ==================================================
+# GANADOSALUD AI - GITIGNORE
+# ==================================================
+
+# 1. PYTHON
 __pycache__/
-.pytest_cache/
 *.pyc
+*.pyo
+.pytest_cache/
+
+# 2. ENTORNOS VIRTUALES
 .venv/
+venv/
+
+# 3. FRONTEND
 node_modules/
+frontend/dist/
+
+# 4. VARIABLES DE ENTORNO Y SECRETOS
 .env
+.env.*
+!.env.example
+
+# 5. SISTEMA OPERATIVO
 .DS_Store
+
+# 6. PRUEBAS Y COBERTURA
+.coverage
+.coverage.*
+htmlcov/
+backend/reports/
+coverage.xml
+
+# 7. MLFLOW - ALMACENAMIENTO LOCAL
+backend/mlruns/
+backend/mlartifacts/
+backend/mlflow.db
+backend/mlflow.db-wal
+backend/mlflow.db-shm
+backend/mlflow.db-journal
+
+# 8. RESPALDOS
+backups/
+
+# 9. ARTEFACTOS GENERADOS POR EL ENTRENAMIENTO
+backend/app/model.joblib
+backend/metrics.json
+
+# 10. RESULTADOS LOCALES DE MONITOREO
+monitoring/resultados/
+
+# 11. ARCHIVOS TEMPORALES
+*.tmp
+*.log

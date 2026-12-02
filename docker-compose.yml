@@ -13,8 +13,13 @@ services:
     environment:
       SIMULAR_LATENCIA: "false"
       RETRASO_SEGUNDOS: "1.5"
-      SIMULAR_ERROR_500: "true"
+      SIMULAR_ERROR_500: "false"
       FRECUENCIA_ERROR: "3"
+
+      # Configuración MLOps
+      MLFLOW_TRACKING_URI: "http://mlflow:5000"
+      MLFLOW_REGISTRY_URI: "http://mlflow:5000"
+
     restart: unless-stopped
 
   # ==================================================
@@ -74,28 +79,53 @@ services:
     restart: unless-stopped
 
   # ==================================================
-  # 6. MLFLOW - SEGUIMIENTO DE EXPERIMENTOS
+  # 6. MLFLOW - MLOPS Y MODEL REGISTRY
   # ==================================================
   mlflow:
     build:
       context: ./monitoring/mlflow
       dockerfile: Dockerfile
+
     container_name: ganadosalud_mlflow
+
     ports:
-      - "5001:5000"
+      - "127.0.0.1:5001:5000"
+
     volumes:
-      # Conserva los experimentos existentes
-      - ./backend/mlruns:/app/mlruns
-    working_dir: /app
+      # Base de datos persistente
+      - mlflow_data:/mlflow/data
+
+      # Modelos, métricas y artefactos
+      - mlflow_artifacts:/mlflow/artifacts
+
+    working_dir: /mlflow
+
     command:
       - mlflow
-      - ui
+      - server
       - --backend-store-uri
-      - /app/mlruns
+      - sqlite:////mlflow/data/mlflow.db
+      - --artifacts-destination
+      - /mlflow/artifacts
+      - --serve-artifacts
       - --host
       - 0.0.0.0
       - --port
       - "5000"
+      - --allowed-hosts
+      - "localhost:*,127.0.0.1:*,mlflow:*"
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:5000/health', timeout=5)"
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
     restart: unless-stopped
 
   # ==================================================
@@ -105,15 +135,20 @@ services:
     build:
       context: .
       dockerfile: monitoring/evidently/Dockerfile
+
     container_name: ganadosalud_evidently
+
     working_dir: /app
+
     volumes:
       - ./backend/dataset.csv:/app/backend/dataset.csv:ro
       - ./monitoring/drift_detection.py:/app/monitoring/drift_detection.py:ro
       - ./monitoring/resultados:/app/monitoring/resultados
+
     command:
       - python
       - monitoring/drift_detection.py
+
     profiles:
       - analisis
 
@@ -124,6 +159,7 @@ services:
     build:
       context: .
       dockerfile: monitoring/autorecovery/Dockerfile
+
     container_name: ganadosalud_auto_recovery
 
     environment:
@@ -131,18 +167,16 @@ services:
       COMPOSE_PROJECT_NAME: "ganadosaludai"
 
     volumes:
-      # Acceso a Docker Engine para recuperar el backend.
+      # Acceso a Docker Engine.
       # Exclusivamente para pruebas académicas locales.
       - /var/run/docker.sock:/var/run/docker.sock
 
-      # Conserva los registros de recuperación en el Mac.
+      # Registros persistentes de recuperación
       - ./monitoring/resultados:/app/resultados
 
     depends_on:
       - backend
 
-    # Se evita el reinicio automático del propio supervisor
-    # si finaliza después de una recuperación fallida.
     restart: "no"
 
 
@@ -150,5 +184,11 @@ services:
 # VOLÚMENES PERSISTENTES
 # ==================================================
 volumes:
+
   prometheus_data:
+
   grafana_data:
+
+  mlflow_data:
+
+  mlflow_artifacts:
