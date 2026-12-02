@@ -89,13 +89,21 @@ jobs:
 
       - name: Validar sintaxis y errores de codigo
         run: |
-          python -m ruff check backend/app backend/tests backend/train.py \
+          python -m ruff check \
+            backend/app \
+            backend/tests \
+            backend/train.py \
+            scripts/sync_mlflow.py \
             --select E9,F63,F7,F82
 
-          python -m compileall -q backend/app backend/train.py
+          python -m compileall -q \
+            backend/app \
+            backend/train.py
+
+          python -m py_compile scripts/sync_mlflow.py
 
       # ============================================
-      # 7. VALIDAR SCRIPTS GITOPS
+      # 7. VALIDAR SCRIPTS GITOPS Y MLOPS
       # ============================================
 
       - name: Validar scripts de automatizacion
@@ -103,9 +111,30 @@ jobs:
           bash -n scripts/setup-codespace.sh
           bash -n scripts/deploy.sh
           bash -n scripts/reconcile.sh
+          bash -n scripts/sync_mlflow.sh
+
+          python -m py_compile scripts/sync_mlflow.py
 
           python -m json.tool \
             .devcontainer/devcontainer.json > /dev/null
+
+          echo "Scripts de automatizacion: CORRECTOS"
+
+      - name: Validar cliente de sincronizacion MLflow
+        run: |
+          python scripts/sync_mlflow.py --help
+
+          python - <<'PY'
+          import mlflow
+          from mlflow import MlflowClient
+          from mlflow.entities import Metric, Param, RunTag
+
+          print("MLflow:", mlflow.__version__)
+
+          assert mlflow.__version__ == "3.5.0"
+
+          print("Cliente de sincronizacion: DISPONIBLE")
+          PY
 
       - name: Validar configuracion declarativa GitOps
         run: |
@@ -142,6 +171,7 @@ jobs:
 
           test -s app/model.joblib
           test -s metrics.json
+          test -s mlflow.db
 
       # ============================================
       # 10. PRUEBAS AUTOMATIZADAS
@@ -186,7 +216,10 @@ jobs:
           model = Path("app/model.joblib")
 
           with open(model, "rb") as file:
-              actual = hashlib.file_digest(file, "sha256").hexdigest()
+              actual = hashlib.file_digest(
+                  file,
+                  "sha256"
+              ).hexdigest()
 
           metrics = json.loads(
               Path("metrics.json").read_text()
@@ -198,13 +231,143 @@ jobs:
           print("SHA-256 obtenido:", actual)
 
           if actual != expected:
-              raise SystemExit("Error de integridad del modelo")
+              raise SystemExit(
+                  "Error de integridad del modelo"
+              )
 
           print("Integridad del modelo: CORRECTA")
           PY
 
       # ============================================
-      # 13. VERSIONAMIENTO DE ARTEFACTOS
+      # 13. VALIDAR ARTEFACTOS MLFLOW
+      # ============================================
+
+      - name: Validar historial y artefactos MLflow
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import sqlite3
+          from pathlib import Path
+
+          from scripts.sync_mlflow import read_source
+
+          backend = Path("backend").resolve()
+
+          database = backend / "mlflow.db"
+
+          metrics = json.loads(
+              (backend / "metrics.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+
+          required = [
+              "mlflow_run_id",
+              "version_modelo",
+              "git_commit",
+              "dataset_sha256",
+              "model_sha256",
+              "accuracy",
+              "balanced_accuracy"
+          ]
+
+          for field in required:
+              if field not in metrics or metrics[field] is None:
+                  raise SystemExit(
+                      f"Metadato requerido ausente: {field}"
+                  )
+
+          connection = sqlite3.connect(
+              f"{database.as_uri()}?mode=ro",
+              uri=True
+          )
+
+          try:
+              integrity = connection.execute(
+                  "PRAGMA integrity_check"
+              ).fetchone()[0]
+
+              if integrity != "ok":
+                  raise SystemExit(
+                      "Base de datos MLflow inconsistente"
+                  )
+
+              print("Integridad SQLite: CORRECTA")
+
+          finally:
+              connection.close()
+
+          # Reutilizar el mismo validador que se
+          # ejecutara posteriormente en Codespaces.
+
+          source = read_source(
+              backend,
+              metrics
+          )
+
+          dataset = backend / "dataset.csv"
+
+          with open(dataset, "rb") as file:
+              dataset_hash = hashlib.file_digest(
+                  file,
+                  "sha256"
+              ).hexdigest()
+
+          if dataset_hash != metrics["dataset_sha256"]:
+              raise SystemExit(
+                  "SHA-256 del dataset inconsistente"
+              )
+
+          if not source["params"]:
+              raise SystemExit(
+                  "No existen parametros registrados"
+              )
+
+          if not source["metrics"]:
+              raise SystemExit(
+                  "No existen metricas registradas"
+              )
+
+          print("Experimento: GanadoSalud_AI")
+
+          print(
+              "Run ID:",
+              metrics["mlflow_run_id"]
+          )
+
+          print(
+              "Version del modelo:",
+              metrics["version_modelo"]
+          )
+
+          print(
+              "Parametros recuperados:",
+              len(source["params"])
+          )
+
+          print(
+              "Puntos de metricas recuperados:",
+              len(source["metrics"])
+          )
+
+          print(
+              "Artefactos del entrenamiento:",
+              source["run_artifacts"]
+          )
+
+          print(
+              "Artefactos del modelo:",
+              source["model_artifacts"]
+          )
+
+          print("Integridad del dataset: CORRECTA")
+          print("Artefactos MLflow: CORRECTOS")
+          print("Validacion de origen para sincronizacion: CORRECTA")
+          PY
+
+      # ============================================
+      # 14. VERSIONAMIENTO DE ARTEFACTOS
       # ============================================
 
       - name: Guardar modelo y metricas
@@ -231,7 +394,7 @@ jobs:
           if-no-files-found: error
 
       # ============================================
-      # 14. CONSTRUCCION DOCKER
+      # 15. CONSTRUCCION DOCKER
       # ============================================
 
       - name: Construir imagen del backend
@@ -244,7 +407,7 @@ jobs:
             backend/
 
       # ============================================
-      # 15. VALIDACION DEL CONTENEDOR
+      # 16. VALIDACION DEL CONTENEDOR
       # ============================================
 
       - name: Ejecutar contenedor de prueba
@@ -259,16 +422,21 @@ jobs:
       - name: Validar disponibilidad de la API
         run: |
           for i in $(seq 1 30); do
+
             if curl -fsS http://localhost:8000/health \
               -o health.json; then
 
               if python -c 'import json; d=json.load(open("health.json")); assert d["status"] == "ok" and d["modelo_cargado"] is True'; then
+
                 cat health.json
                 exit 0
+
               fi
+
             fi
 
             sleep 2
+
           done
 
           echo "El backend no esta disponible"
@@ -287,7 +455,7 @@ jobs:
           test "$LOCAL_HASH" = "$DOCKER_HASH"
 
       # ============================================
-      # 16. CONFIGURAR PUBLICACION EN GHCR
+      # 17. CONFIGURAR PUBLICACION EN GHCR
       # ============================================
 
       - name: Configurar nombre de imagen
@@ -301,7 +469,7 @@ jobs:
           echo "Version de imagen: $GITHUB_SHA"
 
       # ============================================
-      # 17. AUTENTICACION EN GHCR
+      # 18. AUTENTICACION EN GHCR
       # ============================================
 
       - name: Autenticar en GitHub Container Registry
@@ -314,7 +482,7 @@ jobs:
             --password-stdin
 
       # ============================================
-      # 18. PUBLICAR IMAGEN VERSIONADA
+      # 19. PUBLICAR IMAGEN VERSIONADA
       # ============================================
 
       - name: Publicar imagen versionada
@@ -330,7 +498,7 @@ jobs:
           echo "$IMAGE:$GITHUB_SHA"
 
       # ============================================
-      # 19. OBTENER DIGEST DE LA IMAGEN
+      # 20. OBTENER DIGEST DE LA IMAGEN
       # ============================================
 
       - name: Obtener digest de imagen publicada
@@ -343,8 +511,10 @@ jobs:
             grep -F "$IMAGE@sha256:" | head -n 1)
 
           if [[ ! "$IMAGE_REF" =~ @sha256:[a-f0-9]{64}$ ]]; then
+
             echo "No fue posible obtener un digest valido"
             exit 1
+
           fi
 
           echo "Imagen publicada: $IMAGE_REF"
@@ -360,7 +530,7 @@ jobs:
           echo "Referencia de despliegue generada correctamente"
 
       # ============================================
-      # 20. GENERAR METADATOS DEL DESPLIEGUE
+      # 21. GENERAR METADATOS DEL DESPLIEGUE
       # ============================================
 
       - name: Generar metadatos de la imagen
@@ -389,18 +559,53 @@ jobs:
               "model_sha256": metrics.get("model_sha256"),
               "accuracy": metrics.get("accuracy"),
               "balanced_accuracy": metrics.get("balanced_accuracy"),
-              "entorno": "simulacion_academica"
+              "entorno": "simulacion_academica",
+              "mlflow_artifact": (
+                  f"mlflow-{os.environ['GITHUB_RUN_ID']}-"
+                  f"{os.environ['GITHUB_RUN_ATTEMPT']}"
+              ),
+              "mlflow_sync_enabled": True
           }
 
+          required = [
+              "imagen_referencia",
+              "git_commit",
+              "github_run_id",
+              "github_run_attempt",
+              "version_modelo",
+              "mlflow_run_id",
+              "dataset_sha256",
+              "model_sha256",
+              "accuracy",
+              "balanced_accuracy"
+          ]
+
+          for field in required:
+              if release.get(field) is None:
+                  raise SystemExit(
+                      f"Metadato requerido ausente: {field}"
+                  )
+
           Path("release/release.json").write_text(
-              json.dumps(release, indent=4, ensure_ascii=False)
+              json.dumps(
+                  release,
+                  indent=4,
+                  ensure_ascii=False
+              ) + "\n",
+              encoding="utf-8"
           )
 
-          print(json.dumps(release, indent=4, ensure_ascii=False))
+          print(
+              json.dumps(
+                  release,
+                  indent=4,
+                  ensure_ascii=False
+              )
+          )
           PY
 
       # ============================================
-      # 21. GUARDAR ARTEFACTOS DE DESPLIEGUE
+      # 22. GUARDAR ARTEFACTOS DE DESPLIEGUE
       # ============================================
 
       - name: Guardar referencia de despliegue
@@ -413,7 +618,7 @@ jobs:
           if-no-files-found: error
 
       # ============================================
-      # 22. RESUMEN DE PUBLICACION
+      # 23. RESUMEN DE PUBLICACION
       # ============================================
 
       - name: Generar resumen de publicacion
@@ -432,6 +637,10 @@ jobs:
             echo "| Pruebas automatizadas | Aprobadas |"
             echo "| Cobertura minima | 70% |"
             echo "| Integridad del modelo | Verificada |"
+            echo "| Integridad del dataset | Verificada |"
+            echo "| Base de datos MLflow | Validada |"
+            echo "| Artefactos MLflow | Publicados |"
+            echo "| Scripts de sincronizacion | Validados |"
             echo "| Entorno | Simulacion academica |"
             echo ""
             echo "### Referencia inmutable de la imagen"
@@ -439,10 +648,19 @@ jobs:
             echo '```text'
             cat release/image.txt
             echo '```'
+            echo ""
+            echo "### Artefacto MLflow"
+            echo ""
+            echo '```text'
+            echo "mlflow-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            echo '```'
+            echo ""
+            echo "El historial sera importado por el reconciliador"
+            echo "GitOps cuando Codespaces este activo."
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ============================================
-      # 23. LIMPIEZA
+      # 24. LIMPIEZA
       # ============================================
 
       - name: Consultar logs del contenedor
@@ -461,7 +679,7 @@ jobs:
           docker logout ghcr.io
 
   # ==================================================
-  # 24. ENTREGA CONTINUA MEDIANTE GITOPS
+  # 25. ENTREGA CONTINUA MEDIANTE GITOPS
   # ==================================================
 
   gitops:
@@ -486,7 +704,7 @@ jobs:
     steps:
 
       # ============================================
-      # 25. DESCARGAR REPOSITORIO
+      # 26. DESCARGAR REPOSITORIO
       # ============================================
 
       - name: Descargar configuracion GitOps
@@ -497,7 +715,7 @@ jobs:
           persist-credentials: true
 
       # ============================================
-      # 26. VALIDAR VERSION DEL CODIGO
+      # 27. VALIDAR VERSION DEL CODIGO
       # ============================================
 
       - name: Verificar que la version sigue vigente
@@ -510,13 +728,15 @@ jobs:
           echo "Commit actual de main: $CURRENT_SHA"
 
           if [ "$CURRENT_SHA" != "$GITHUB_SHA" ]; then
+
             echo "Existe una version posterior en main."
             echo "Se cancela la promocion de esta imagen."
             exit 1
+
           fi
 
       # ============================================
-      # 27. RECUPERAR METADATOS
+      # 28. RECUPERAR METADATOS
       # ============================================
 
       - name: Descargar artefacto de despliegue
@@ -526,7 +746,81 @@ jobs:
           path: release/
 
       # ============================================
-      # 28. ACTUALIZAR DIGEST GITOPS
+      # 29. VALIDAR METADATOS MLOPS
+      # ============================================
+
+      - name: Validar referencia de sincronizacion MLflow
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          release = json.loads(
+              Path("release/release.json").read_text()
+          )
+
+          if release["github_run_id"] != os.environ["GITHUB_RUN_ID"]:
+              raise SystemExit(
+                  "GitHub Run ID inconsistente"
+              )
+
+          if release["github_run_attempt"] != os.environ["GITHUB_RUN_ATTEMPT"]:
+              raise SystemExit(
+                  "GitHub Run Attempt inconsistente"
+              )
+
+          if not re.fullmatch(
+              r"[a-f0-9]{32}",
+              release["mlflow_run_id"]
+          ):
+              raise SystemExit(
+                  "MLflow Run ID invalido"
+              )
+
+          for field in [
+              "dataset_sha256",
+              "model_sha256"
+          ]:
+              if not re.fullmatch(
+                  r"[a-f0-9]{64}",
+                  release[field]
+              ):
+                  raise SystemExit(
+                      f"Hash invalido: {field}"
+                  )
+
+          expected_artifact = (
+              f"mlflow-{os.environ['GITHUB_RUN_ID']}-"
+              f"{os.environ['GITHUB_RUN_ATTEMPT']}"
+          )
+
+          if release["mlflow_artifact"] != expected_artifact:
+              raise SystemExit(
+                  "Nombre de artefacto MLflow inconsistente"
+              )
+
+          if release["mlflow_sync_enabled"] is not True:
+              raise SystemExit(
+                  "Sincronizacion MLflow no habilitada"
+              )
+
+          print(
+              "MLflow Run ID:",
+              release["mlflow_run_id"]
+          )
+
+          print(
+              "Artefacto:",
+              release["mlflow_artifact"]
+          )
+
+          print("Metadatos MLOps: CORRECTOS")
+          PY
+
+      # ============================================
+      # 30. ACTUALIZAR DIGEST GITOPS
       # ============================================
 
       - name: Actualizar imagen del estado deseado
@@ -551,9 +845,13 @@ jobs:
           )
 
           if not re.fullmatch(pattern, image):
-              raise SystemExit("Referencia de imagen invalida")
+              raise SystemExit(
+                  "Referencia de imagen invalida"
+              )
 
-          compose = Path("deploy/docker-compose.gitops.yml")
+          compose = Path(
+              "deploy/docker-compose.gitops.yml"
+          )
 
           content = compose.read_text()
 
@@ -580,10 +878,14 @@ jobs:
           )
 
           if release["imagen_referencia"] != image:
-              raise SystemExit("Los metadatos no coinciden")
+              raise SystemExit(
+                  "Los metadatos no coinciden"
+              )
 
           if release["git_commit"] != os.environ["GITHUB_SHA"]:
-              raise SystemExit("Commit de origen incorrecto")
+              raise SystemExit(
+                  "Commit de origen incorrecto"
+              )
 
           compose.write_text(updated)
 
@@ -592,7 +894,8 @@ jobs:
                   release,
                   indent=4,
                   ensure_ascii=False
-              ) + "\n"
+              ) + "\n",
+              encoding="utf-8"
           )
 
           print("Estado deseado actualizado:")
@@ -600,7 +903,7 @@ jobs:
           PY
 
       # ============================================
-      # 29. VALIDAR CONFIGURACION ACTUALIZADA
+      # 31. VALIDAR CONFIGURACION ACTUALIZADA
       # ============================================
 
       - name: Validar Docker Compose GitOps
@@ -625,17 +928,25 @@ jobs:
           backend = config["services"]["backend"]
 
           if backend["image"] != os.environ["IMAGE_REF"]:
-              raise SystemExit("Imagen GitOps incorrecta")
+              raise SystemExit(
+                  "Imagen GitOps incorrecta"
+              )
 
           if backend.get("build"):
-              raise SystemExit("El backend no debe reconstruirse")
+              raise SystemExit(
+                  "El backend no debe reconstruirse"
+              )
 
           print("Configuracion declarativa: CORRECTA")
-          print("Imagen aprobada:", backend["image"])
+
+          print(
+              "Imagen aprobada:",
+              backend["image"]
+          )
           PY
 
       # ============================================
-      # 30. REGISTRAR CAMBIOS
+      # 32. REGISTRAR CAMBIOS
       # ============================================
 
       - name: Mostrar cambios del estado deseado
@@ -645,7 +956,7 @@ jobs:
           cat deploy/release.json
 
       # ============================================
-      # 31. COMMIT AUTOMATICO GITOPS
+      # 33. COMMIT AUTOMATICO GITOPS
       # ============================================
 
       - name: Publicar estado deseado en GitHub
@@ -660,18 +971,22 @@ jobs:
             deploy/release.json
 
           if git diff --cached --quiet; then
+
             echo "El estado deseado ya esta actualizado"
+
           else
+
             git commit \
               -m "chore(gitops): actualizar imagen del backend [skip ci]"
 
             git push origin HEAD:main
+
           fi
 
           echo "GITOPS_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       # ============================================
-      # 32. GUARDAR EVIDENCIA GITOPS
+      # 34. GUARDAR EVIDENCIA GITOPS
       # ============================================
 
       - name: Generar evidencia de actualizacion
@@ -693,6 +1008,45 @@ jobs:
           printf '%s\n' "$IMAGE_REF" \
             > gitops-evidence/image.txt
 
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          release = json.loads(
+              Path("deploy/release.json").read_text()
+          )
+
+          evidence = {
+              "proyecto": "GanadoSalud AI",
+              "estado": "PENDIENTE_DE_SINCRONIZACION",
+              "destino": "GitHub Codespaces",
+              "experimento": "GanadoSalud_AI",
+              "modelo": "GanadoSalud_RandomForest",
+              "github_run_id": release["github_run_id"],
+              "github_run_attempt": release["github_run_attempt"],
+              "mlflow_run_id": release["mlflow_run_id"],
+              "mlflow_artifact": release["mlflow_artifact"],
+              "version_modelo": release["version_modelo"],
+              "dataset_sha256": release["dataset_sha256"],
+              "model_sha256": release["model_sha256"],
+              "git_commit": release["git_commit"],
+              "imagen_referencia": release["imagen_referencia"]
+          }
+
+          Path(
+              "gitops-evidence/mlflow-sync.json"
+          ).write_text(
+              json.dumps(
+                  evidence,
+                  indent=4,
+                  ensure_ascii=False
+              ) + "\n",
+              encoding="utf-8"
+          )
+
+          print("Evidencia de sincronizacion generada")
+          PY
+
       - name: Publicar evidencia GitOps
         uses: actions/upload-artifact@v4
         with:
@@ -702,7 +1056,7 @@ jobs:
           if-no-files-found: error
 
       # ============================================
-      # 33. RESUMEN FINAL GITOPS
+      # 35. RESUMEN FINAL GITOPS
       # ============================================
 
       - name: Generar resumen de entrega continua
@@ -717,10 +1071,13 @@ jobs:
             echo "| Publicacion GHCR | Completada |"
             echo "| Estado deseado | Actualizado |"
             echo "| Configuracion declarativa | Validada |"
+            echo "| Artefactos MLflow | Disponibles |"
+            echo "| Metadatos MLOps | Validados |"
             echo "| Commit del codigo | $GITHUB_SHA |"
             echo "| Commit GitOps | $GITOPS_COMMIT |"
             echo "| Destino | GitHub Codespaces |"
             echo "| Despliegue remoto | Pendiente de reconciliacion |"
+            echo "| Sincronizacion MLflow | Pendiente de reconciliacion |"
             echo ""
             echo "### Imagen aprobada"
             echo ""
@@ -728,6 +1085,16 @@ jobs:
             echo "$IMAGE_REF"
             echo '```'
             echo ""
+            echo "### Artefacto MLflow aprobado"
+            echo ""
+            echo '```text'
+            echo "mlflow-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            echo '```'
+            echo ""
             echo "El reconciliador consultara GitHub y aplicara"
             echo "el estado deseado cuando Codespaces este activo."
+            echo ""
+            echo "Posteriormente importara el entrenamiento"
+            echo "en el servidor MLflow sin volver a entrenar"
+            echo "el modelo ni sobrescribir la base de datos."
           } >> "$GITHUB_STEP_SUMMARY"

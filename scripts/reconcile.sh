@@ -4,6 +4,11 @@
 set -euo pipefail
 
 # ==================================================
+# GANADOSALUD AI
+# RECONCILIADOR GITOPS Y MLOPS
+# ==================================================
+
+# ==================================================
 # 1. CONFIGURACION GENERAL
 # ==================================================
 
@@ -29,7 +34,16 @@ LAST_RELEASE_FILE="$STATE_DIR/last_release.json"
 
 LOCK_FILE="$STATE_DIR/reconcile.lock"
 
+# Configuracion de sincronizacion MLflow.
+
+MLFLOW_SYNC_STATE_DIR="$STATE_DIR/mlflow-sync"
+
+MLFLOW_SYNC_SCRIPT="$DEPLOY_DIR/scripts/sync_mlflow.sh"
+
+MLFLOW_CONTAINER="ganadosalud_mlflow"
+
 mkdir -p "$STATE_DIR"
+mkdir -p "$MLFLOW_SYNC_STATE_DIR"
 
 cd "$PROJECT_ROOT"
 
@@ -110,8 +124,6 @@ get_approved_commit() {
     local source_commit
     local parent_commit
 
-    # Buscar el ultimo commit que modifico release.json.
-
     candidate="$(git log -1 \
         --format=%H \
         "origin/$BRANCH" \
@@ -182,7 +194,7 @@ for field in ["model_sha256", "dataset_sha256"]:
 print(commit)
 ')" || return 1
 
-    # Verificar que el commit del codigo existe.
+    # Verificar que el commit de codigo existe.
 
     git cat-file -e \
         "${source_commit}^{commit}" || return 1
@@ -205,6 +217,11 @@ print(commit)
     # los archivos declarativos de despliegue.
 
     local changed_file
+    local changed_files
+
+    changed_files="$(git diff --name-only \
+        "$source_commit" \
+        "$candidate")" || return 1
 
     while IFS= read -r changed_file; do
 
@@ -217,6 +234,7 @@ print(commit)
                 ;;
 
             *)
+
                 log "ERROR: Cambio no permitido en promocion: $changed_file" >&2
 
                 return 1
@@ -224,11 +242,7 @@ print(commit)
 
         esac
 
-    done < <(
-        git diff --name-only \
-            "$source_commit" \
-            "$candidate"
-    )
+    done <<< "$changed_files"
 
     # Confirmar que la version pertenece
     # al historial de la rama principal.
@@ -311,7 +325,7 @@ validate_desired_state() {
 import json
 import sys
 
-with open(sys.argv[1]) as file:
+with open(sys.argv[1], encoding="utf-8") as file:
 
     release = json.load(file)
 
@@ -399,6 +413,7 @@ check_services() {
                 ;;
 
             *)
+
                 log "Servicio no disponible: $service ($health)"
 
                 return 1
@@ -428,7 +443,7 @@ check_backend_image() {
 import json
 import sys
 
-with open(sys.argv[1]) as file:
+with open(sys.argv[1], encoding="utf-8") as file:
 
     release = json.load(file)
 
@@ -482,7 +497,7 @@ check_model_integrity() {
 import json
 import sys
 
-with open(sys.argv[1]) as file:
+with open(sys.argv[1], encoding="utf-8") as file:
 
     release = json.load(file)
 
@@ -675,6 +690,7 @@ recover_services() {
     local service
     local container_id
     local health
+    local backend_recreated=false
 
     log "Iniciando recuperacion automatica"
 
@@ -708,6 +724,12 @@ recover_services() {
                 --force-recreate \
                 "$service" || return 1
 
+            if [ "$service" = "backend" ]; then
+
+                backend_recreated=true
+
+            fi
+
         fi
 
     done
@@ -727,8 +749,15 @@ recover_services() {
             --force-recreate \
             backend || return 1
 
-        # Reiniciar Nginx para resolver nuevamente
-        # la direccion interna del backend.
+        backend_recreated=true
+
+    fi
+
+    # Reiniciar Nginx cuando el backend fue recreado.
+
+    if [ "$backend_recreated" = "true" ]; then
+
+        log "Reiniciando frontend para actualizar conexion"
 
         "${COMPOSE[@]}" restart frontend || return 1
 
@@ -757,7 +786,445 @@ recover_services() {
 }
 
 # ==================================================
-# 16. RECONCILIAR ESTADO DESEADO
+# 16. CONSULTAR ESTADO REMOTO DE MLFLOW
+# ==================================================
+
+check_mlflow_sync_status() {
+
+    local source_run_id="$1"
+    local expected_hash="$2"
+
+    docker exec -i \
+        -e MLFLOW_HTTP_REQUEST_TIMEOUT=15 \
+        -e MLFLOW_HTTP_REQUEST_MAX_RETRIES=1 \
+        "$MLFLOW_CONTAINER" \
+        python - "$source_run_id" "$expected_hash" <<'PY'
+import json
+import sys
+
+from mlflow import MlflowClient
+
+source_run_id = sys.argv[1]
+expected_hash = sys.argv[2]
+
+client = MlflowClient(
+    tracking_uri="http://127.0.0.1:5000",
+    registry_uri="http://127.0.0.1:5000"
+)
+
+experiment = client.get_experiment_by_name(
+    "GanadoSalud_AI"
+)
+
+def pending():
+
+    print(json.dumps({
+        "estado": "PENDING"
+    }))
+
+    sys.exit(0)
+
+
+if experiment is None:
+
+    pending()
+
+runs = client.search_runs(
+    experiment_ids=[experiment.experiment_id],
+    filter_string=(
+        "tags.`gitops.source_run_id` = "
+        f"'{source_run_id}'"
+    ),
+    max_results=10
+)
+
+if len(runs) > 1:
+
+    raise SystemExit(
+        "Entrenamientos duplicados en MLflow"
+    )
+
+if not runs:
+
+    pending()
+
+run = runs[0]
+
+if run.info.status != "FINISHED":
+
+    pending()
+
+if run.data.tags.get(
+    "gitops.sync_status"
+) != "COMPLETED":
+
+    pending()
+
+if run.data.tags.get(
+    "gitops.model_sha256"
+) != expected_hash:
+
+    raise SystemExit(
+        "SHA-256 registrado en MLflow inconsistente"
+    )
+
+versions = client.search_model_versions(
+    "name = 'GanadoSalud_RandomForest'"
+)
+
+matches = [
+    version
+    for version in versions
+    if version.run_id == run.info.run_id
+]
+
+if len(matches) > 1:
+
+    raise SystemExit(
+        "Versiones duplicadas en Model Registry"
+    )
+
+if not matches:
+
+    pending()
+
+version = matches[0]
+
+if version.status != "READY":
+
+    pending()
+
+if version.tags.get(
+    "gitops.model_sha256"
+) != expected_hash:
+
+    raise SystemExit(
+        "SHA-256 de la version registrada inconsistente"
+    )
+
+print(json.dumps({
+    "estado": "COMPLETED",
+    "mlflow_run_id_destino": run.info.run_id,
+    "version_modelo_destino": str(version.version),
+    "modelo": version.name,
+    "experiment_id": experiment.experiment_id,
+    "model_sha256": expected_hash
+}))
+PY
+
+}
+
+# ==================================================
+# 17. GUARDAR EVIDENCIA DE SINCRONIZACION MLFLOW
+# ==================================================
+
+save_mlflow_sync_state() {
+
+    local release_file="$1"
+    local sync_state_file="$2"
+    local remote_result="$3"
+
+    python3 - \
+        "$release_file" \
+        "$sync_state_file.tmp" \
+        "$remote_result" <<'PY' || return 1
+import json
+import sys
+
+from datetime import datetime, timezone
+
+with open(sys.argv[1], encoding="utf-8") as file:
+
+    release = json.load(file)
+
+remote = json.loads(sys.argv[3])
+
+if remote["estado"] != "COMPLETED":
+
+    raise SystemExit(
+        "La sincronizacion no esta completada"
+    )
+
+state = {
+    "proyecto": "GanadoSalud AI",
+    "estado": "SINCRONIZACION_EXITOSA",
+    "fecha_utc": datetime.now(
+        timezone.utc
+    ).isoformat(),
+    "entorno": "GitHub Codespaces",
+    "experimento": "GanadoSalud_AI",
+    "experiment_id": remote["experiment_id"],
+    "modelo": remote["modelo"],
+    "github_run_id": release["github_run_id"],
+    "github_run_attempt": release["github_run_attempt"],
+    "mlflow_run_id_original": release["mlflow_run_id"],
+    "mlflow_run_id_destino": remote[
+        "mlflow_run_id_destino"
+    ],
+    "git_commit": release["git_commit"],
+    "version_modelo_original": release[
+        "version_modelo"
+    ],
+    "version_modelo_destino": remote[
+        "version_modelo_destino"
+    ],
+    "imagen_referencia": release[
+        "imagen_referencia"
+    ],
+    "dataset_sha256": release["dataset_sha256"],
+    "model_sha256": release["model_sha256"],
+    "accuracy": release["accuracy"],
+    "balanced_accuracy": release[
+        "balanced_accuracy"
+    ]
+}
+
+with open(
+    sys.argv[2],
+    "w",
+    encoding="utf-8"
+) as file:
+
+    json.dump(
+        state,
+        file,
+        indent=4,
+        ensure_ascii=False
+    )
+
+PY
+
+    mv "$sync_state_file.tmp" \
+        "$sync_state_file" || return 1
+
+    log "Evidencia MLflow registrada: $sync_state_file"
+
+    return 0
+
+}
+
+# ==================================================
+# 18. SINCRONIZAR ENTRENAMIENTO MLFLOW
+# ==================================================
+
+sync_mlflow_training() {
+
+    local release_file
+    local source_run_id
+    local expected_hash
+    local sync_state_file
+    local remote_result
+    local remote_status
+
+    release_file="$DEPLOY_DIR/deploy/release.json"
+
+    # Permitir el funcionamiento de versiones
+    # anteriores a la integracion de MLflow.
+
+    if [ ! -f "$MLFLOW_SYNC_SCRIPT" ]; then
+
+        log "La version aprobada no incluye sincronizacion MLflow"
+
+        return 0
+
+    fi
+
+    if [ ! -f "$release_file" ]; then
+
+        log "ERROR MLFLOW: release.json no encontrado"
+
+        return 1
+
+    fi
+
+    # Obtener el identificador del entrenamiento
+    # aprobado por GitHub Actions.
+
+    source_run_id="$(python3 \
+        - "$release_file" <<'PY'
+import json
+import re
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as file:
+
+    release = json.load(file)
+
+run_id = release["mlflow_run_id"]
+
+if not re.fullmatch(r"[a-f0-9]{32}", run_id):
+
+    raise SystemExit("MLflow Run ID invalido")
+
+print(run_id)
+PY
+    )" || return 1
+
+    expected_hash="$(python3 \
+        - "$release_file" <<'PY'
+import json
+import re
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as file:
+
+    release = json.load(file)
+
+model_hash = release["model_sha256"]
+
+if not re.fullmatch(r"[a-f0-9]{64}", model_hash):
+
+    raise SystemExit("SHA-256 invalido")
+
+print(model_hash)
+PY
+    )" || return 1
+
+    sync_state_file="$MLFLOW_SYNC_STATE_DIR/${source_run_id}.json"
+
+    # Comprobar disponibilidad del servidor.
+
+    if ! curl -fsS \
+        --max-time 10 \
+        http://localhost:5001/health \
+        > /dev/null; then
+
+        log "MLflow no disponible para sincronizacion"
+
+        return 1
+
+    fi
+
+    # Consultar el servidor antes de descargar
+    # nuevamente los artefactos.
+
+    remote_result="$(check_mlflow_sync_status \
+        "$source_run_id" \
+        "$expected_hash")" || {
+
+        log "ERROR: No se pudo consultar MLflow"
+
+        return 1
+
+    }
+
+    remote_status="$(printf '%s' "$remote_result" |
+        python3 -c '
+import json
+import sys
+
+print(json.load(sys.stdin)["estado"])
+')" || return 1
+
+    # Si el entrenamiento ya existe, evitar
+    # descargar e importar nuevamente.
+
+    if [ "$remote_status" = "COMPLETED" ]; then
+
+        log "Entrenamiento MLflow previamente sincronizado"
+
+        log "MLflow Run ID original: $source_run_id"
+
+        # Recuperar evidencia local si no existe.
+
+        if [ ! -f "$sync_state_file" ]; then
+
+            save_mlflow_sync_state \
+                "$release_file" \
+                "$sync_state_file" \
+                "$remote_result" || return 1
+
+        fi
+
+        return 0
+
+    fi
+
+    if [ "$remote_status" != "PENDING" ]; then
+
+        log "ERROR: Estado de sincronizacion desconocido"
+
+        return 1
+
+    fi
+
+    # GitHub CLI solamente es requerido cuando
+    # se necesita descargar un entrenamiento.
+
+    if ! command -v gh > /dev/null 2>&1; then
+
+        log "ERROR MLFLOW: GitHub CLI no disponible"
+
+        return 1
+
+    fi
+
+    log "=================================================="
+
+    log "INICIANDO SINCRONIZACION AUTOMATICA DE MLFLOW"
+
+    log "=================================================="
+
+    log "MLflow Run ID original: $source_run_id"
+
+    # Ejecutar el script desde el worktree aprobado.
+
+    if ! bash "$MLFLOW_SYNC_SCRIPT"; then
+
+        log "ERROR: Sincronizacion MLflow pendiente"
+
+        log "Se reintentara en el siguiente ciclo"
+
+        return 1
+
+    fi
+
+    # Verificar nuevamente el estado remoto
+    # antes de registrar la sincronizacion exitosa.
+
+    remote_result="$(check_mlflow_sync_status \
+        "$source_run_id" \
+        "$expected_hash")" || return 1
+
+    remote_status="$(printf '%s' "$remote_result" |
+        python3 -c '
+import json
+import sys
+
+print(json.load(sys.stdin)["estado"])
+')" || return 1
+
+    if [ "$remote_status" != "COMPLETED" ]; then
+
+        log "ERROR: MLflow no confirma la sincronizacion"
+
+        return 1
+
+    fi
+
+    # Guardar evidencia independiente del despliegue.
+
+    save_mlflow_sync_state \
+        "$release_file" \
+        "$sync_state_file" \
+        "$remote_result" || return 1
+
+    log "=================================================="
+
+    log "SINCRONIZACION MLFLOW EXITOSA"
+
+    log "=================================================="
+
+    log "MLflow Run ID original: $source_run_id"
+
+    log "Evidencia: $sync_state_file"
+
+    return 0
+
+}
+
+# ==================================================
+# 19. RECONCILIAR ESTADO DESEADO
 # ==================================================
 
 reconcile() {
@@ -803,7 +1270,9 @@ reconcile() {
 
     fi
 
-    # Despliegue inicial o nueva version aprobada.
+    # ==================================================
+    # DESPLIEGUE INICIAL O NUEVA VERSION APROBADA
+    # ==================================================
 
     if [ "$approved_commit" != "$deployed_commit" ] ||
         [ "$approved_commit" != "$worktree_commit" ]; then
@@ -813,11 +1282,24 @@ reconcile() {
         deploy_approved_version \
             "$approved_commit" || return 1
 
+        # La sincronizacion de MLflow es independiente
+        # del resultado del despliegue.
+
+        if ! sync_mlflow_training; then
+
+            log "ADVERTENCIA: Sincronizacion MLflow pendiente"
+
+            log "GanadoSalud AI permanece desplegado"
+
+        fi
+
         return 0
 
     fi
 
-    # Verificar que el directorio no fue alterado.
+    # ==================================================
+    # VALIDAR DIRECTORIO DE DESPLIEGUE
+    # ==================================================
 
     if [ -n "$(git -C "$DEPLOY_DIR" status --porcelain)" ]; then
 
@@ -831,15 +1313,18 @@ reconcile() {
 
     validate_desired_state || return 1
 
-    # Aplicar la configuracion declarativa.
-    # Docker Compose no reconstruira el backend.
+    # ==================================================
+    # APLICAR CONFIGURACION DECLARATIVA
+    # ==================================================
 
     "${COMPOSE[@]}" up -d \
         --no-build \
         --remove-orphans \
         "${SERVICES[@]}" || return 1
 
-    # Detectar desviaciones del estado deseado.
+    # ==================================================
+    # DETECTAR Y RECUPERAR DRIFT
+    # ==================================================
 
     if ! check_current_state; then
 
@@ -858,6 +1343,25 @@ reconcile() {
 
     check_current_state || return 1
 
+    # ==================================================
+    # SINCRONIZAR MLFLOW
+    # ==================================================
+
+    # Verificar en cada ciclo si el entrenamiento
+    # aprobado ya fue importado.
+    #
+    # Si existe, no se descargan los artefactos.
+    # Si no existe, se realiza la importacion.
+    # Si falla, se reintenta en el siguiente ciclo.
+
+    if ! sync_mlflow_training; then
+
+        log "ADVERTENCIA: Sincronizacion MLflow pendiente"
+
+        log "Se reintentara automaticamente"
+
+    fi
+
     log "Estado reconciliado correctamente"
 
     return 0
@@ -865,7 +1369,7 @@ reconcile() {
 }
 
 # ==================================================
-# 17. EJECUCION CONTINUA
+# 20. EJECUCION CONTINUA
 # ==================================================
 
 run_loop() {
@@ -886,13 +1390,21 @@ run_loop() {
 
     trap 'exit 0' INT TERM
 
-    log "Reconciliador GitOps iniciado"
+    log "=================================================="
+
+    log "RECONCILIADOR GITOPS Y MLOPS INICIADO"
+
+    log "=================================================="
 
     log "Intervalo: $INTERVAL segundos"
 
     log "Repositorio: $PROJECT_ROOT"
 
     log "Directorio de despliegue: $DEPLOY_DIR"
+
+    log "Sincronizacion automatica MLflow habilitada"
+
+    log "Directorio de evidencias: $MLFLOW_SYNC_STATE_DIR"
 
     while true; do
 
@@ -909,7 +1421,7 @@ run_loop() {
 }
 
 # ==================================================
-# 18. INICIAR RECONCILIADOR
+# 21. INICIAR RECONCILIADOR
 # ==================================================
 
 start() {
@@ -943,7 +1455,7 @@ start() {
 }
 
 # ==================================================
-# 19. DETENER RECONCILIADOR
+# 22. DETENER RECONCILIADOR
 # ==================================================
 
 stop() {
@@ -975,7 +1487,7 @@ stop() {
 }
 
 # ==================================================
-# 20. MOSTRAR ESTADO
+# 23. MOSTRAR ESTADO
 # ==================================================
 
 status() {
@@ -992,6 +1504,10 @@ status() {
         log "Reconciliador detenido"
 
     fi
+
+    # ==================================================
+    # ESTADO DEL DESPLIEGUE
+    # ==================================================
 
     if [ -f "$LAST_COMMIT_FILE" ]; then
 
@@ -1013,6 +1529,95 @@ status() {
 
     fi
 
+    # ==================================================
+    # ESTADO DE SINCRONIZACION MLFLOW
+    # ==================================================
+
+    echo ""
+
+    echo "=================================================="
+
+    echo " ESTADO DE SINCRONIZACION MLFLOW"
+
+    echo "=================================================="
+
+    local sync_file
+    local count=0
+
+    if [ -d "$MLFLOW_SYNC_STATE_DIR" ]; then
+
+        for sync_file in "$MLFLOW_SYNC_STATE_DIR"/*.json; do
+
+            [ -f "$sync_file" ] || continue
+
+            count=$((count + 1))
+
+            echo ""
+
+            python3 -m json.tool "$sync_file"
+
+        done
+
+    fi
+
+    echo ""
+
+    echo "Evidencias locales de sincronizacion: $count"
+
+    if [ "$count" -eq 0 ]; then
+
+        echo "No existen evidencias de sincronizacion"
+
+    fi
+
+    # Consultar el estado remoto del entrenamiento
+    # correspondiente a la version desplegada.
+
+    if [ -f "$LAST_RELEASE_FILE" ]; then
+
+        local source_run_id
+        local expected_hash
+        local remote_result
+
+        source_run_id="$(python3 -c '
+import json
+import sys
+
+with open(sys.argv[1]) as file:
+    print(json.load(file)["mlflow_run_id"])
+' "$LAST_RELEASE_FILE")" || return 1
+
+        expected_hash="$(python3 -c '
+import json
+import sys
+
+with open(sys.argv[1]) as file:
+    print(json.load(file)["model_sha256"])
+' "$LAST_RELEASE_FILE")" || return 1
+
+        echo ""
+
+        echo "Estado remoto del entrenamiento vigente:"
+
+        if remote_result="$(check_mlflow_sync_status \
+            "$source_run_id" \
+            "$expected_hash")"; then
+
+            printf '%s\n' "$remote_result" |
+                python3 -m json.tool
+
+        else
+
+            echo "No fue posible consultar MLflow"
+
+        fi
+
+    fi
+
+    # ==================================================
+    # ESTADO DE LOS CONTENEDORES
+    # ==================================================
+
     if [ -e "$DEPLOY_DIR/.git" ]; then
 
         echo ""
@@ -1022,6 +1627,10 @@ status() {
         "${COMPOSE[@]}" ps || true
 
     fi
+
+    # ==================================================
+    # ULTIMOS EVENTOS
+    # ==================================================
 
     if [ -f "$LOG_FILE" ]; then
 
@@ -1036,7 +1645,7 @@ status() {
 }
 
 # ==================================================
-# 21. CONSULTAR LOGS
+# 24. CONSULTAR LOGS
 # ==================================================
 
 show_logs() {
@@ -1048,28 +1657,33 @@ show_logs() {
 }
 
 # ==================================================
-# 22. MENU DE EJECUCION
+# 25. MENU DE EJECUCION
 # ==================================================
 
 case "${1:---once}" in
 
     --start)
+
         start
         ;;
 
     --stop)
+
         stop
         ;;
 
     --status)
+
         status
         ;;
 
     --logs)
+
         show_logs
         ;;
 
     --loop)
+
         run_loop
         ;;
 
@@ -1086,7 +1700,6 @@ case "${1:---once}" in
         }
 
         reconcile
-
         ;;
 
     *)
