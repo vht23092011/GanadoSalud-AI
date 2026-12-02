@@ -14,12 +14,7 @@
     },
 
     "forwardPorts": [
-        3000,
-        8000,
-        5001,
-        9090,
-        3001,
-        9093
+        3000
     ],
 
     "portsAttributes": {
@@ -29,24 +24,28 @@
         },
         "8000": {
             "label": "FastAPI - Backend",
-            "onAutoForward": "silent"
+            "onAutoForward": "ignore"
         },
         "5001": {
             "label": "MLflow",
-            "onAutoForward": "silent"
+            "onAutoForward": "ignore"
         },
         "9090": {
             "label": "Prometheus",
-            "onAutoForward": "silent"
+            "onAutoForward": "ignore"
         },
         "3001": {
             "label": "Grafana",
-            "onAutoForward": "silent"
+            "onAutoForward": "ignore"
         },
         "9093": {
             "label": "Alertmanager",
-            "onAutoForward": "silent"
+            "onAutoForward": "ignore"
         }
+    },
+
+    "otherPortsAttributes": {
+        "onAutoForward": "ignore"
     },
 
     "customizations": {
