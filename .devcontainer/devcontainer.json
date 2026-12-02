@@ -1,0 +1,66 @@
+{
+    "name": "GanadoSalud AI - MLOps y GitOps",
+
+    "image": "mcr.microsoft.com/devcontainers/universal:2",
+
+    "features": {
+        "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+    },
+
+    "hostRequirements": {
+        "cpus": 2,
+        "memory": "8gb",
+        "storage": "32gb"
+    },
+
+    "forwardPorts": [
+        3000,
+        8000,
+        5001,
+        9090,
+        3001,
+        9093
+    ],
+
+    "portsAttributes": {
+        "3000": {
+            "label": "GanadoSalud AI - Frontend",
+            "onAutoForward": "notify"
+        },
+        "8000": {
+            "label": "FastAPI - Backend",
+            "onAutoForward": "silent"
+        },
+        "5001": {
+            "label": "MLflow",
+            "onAutoForward": "silent"
+        },
+        "9090": {
+            "label": "Prometheus",
+            "onAutoForward": "silent"
+        },
+        "3001": {
+            "label": "Grafana",
+            "onAutoForward": "silent"
+        },
+        "9093": {
+            "label": "Alertmanager",
+            "onAutoForward": "silent"
+        }
+    },
+
+    "customizations": {
+        "vscode": {
+            "extensions": [
+                "ms-python.python",
+                "ms-azuretools.vscode-docker",
+                "redhat.vscode-yaml",
+                "github.vscode-github-actions"
+            ]
+        }
+    },
+
+    "postCreateCommand": "bash scripts/setup-codespace.sh",
+
+    "postStartCommand": "bash scripts/reconcile.sh --start"
+}

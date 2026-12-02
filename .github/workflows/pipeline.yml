@@ -1,5 +1,5 @@
 
-name: GanadoSalud AI - MLOps CI/CD
+name: GanadoSalud AI - MLOps CI/CD y GitOps
 
 # ==================================================
 # 1. ACTIVACION DEL PIPELINE
@@ -9,6 +9,9 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "deploy/docker-compose.gitops.yml"
+      - "deploy/release.json"
 
   pull_request:
     branches:
@@ -18,6 +21,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ganadosalud-${{ github.ref }}
+  cancel-in-progress: false
 
 # ==================================================
 # 2. INTEGRACION CONTINUA
@@ -35,6 +42,9 @@ jobs:
     permissions:
       contents: read
       packages: write
+
+    outputs:
+      image_ref: ${{ steps.image-digest.outputs.image_ref }}
 
     env:
       SIMULAR_LATENCIA: "false"
@@ -85,7 +95,32 @@ jobs:
           python -m compileall -q backend/app backend/train.py
 
       # ============================================
-      # 7. VALIDACION DE DATOS
+      # 7. VALIDAR SCRIPTS GITOPS
+      # ============================================
+
+      - name: Validar scripts de automatizacion
+        run: |
+          bash -n scripts/setup-codespace.sh
+          bash -n scripts/deploy.sh
+          bash -n scripts/reconcile.sh
+
+          python -m json.tool \
+            .devcontainer/devcontainer.json > /dev/null
+
+      - name: Validar configuracion declarativa GitOps
+        run: |
+          docker compose \
+            -f docker-compose.yml \
+            -f deploy/docker-compose.gitops.yml \
+            config --quiet
+
+          docker compose \
+            -f docker-compose.yml \
+            -f deploy/docker-compose.gitops.yml \
+            config --images
+
+      # ============================================
+      # 8. VALIDACION DE DATOS
       # ============================================
 
       - name: Ejecutar pruebas de calidad de datos
@@ -94,7 +129,7 @@ jobs:
           python -m pytest tests/test_data.py -v
 
       # ============================================
-      # 8. ENTRENAMIENTO MLOPS
+      # 9. ENTRENAMIENTO MLOPS
       # ============================================
 
       - name: Entrenar y versionar modelo con MLflow
@@ -109,7 +144,7 @@ jobs:
           test -s metrics.json
 
       # ============================================
-      # 9. PRUEBAS AUTOMATIZADAS
+      # 10. PRUEBAS AUTOMATIZADAS
       # ============================================
 
       - name: Ejecutar pruebas y validar cobertura
@@ -124,7 +159,7 @@ jobs:
             --junitxml=reports/test-results.xml
 
       # ============================================
-      # 10. PUBLICAR REPORTES
+      # 11. PUBLICAR REPORTES
       # ============================================
 
       - name: Guardar reportes de pruebas
@@ -137,7 +172,7 @@ jobs:
           if-no-files-found: warn
 
       # ============================================
-      # 11. VALIDAR INTEGRIDAD DEL MODELO
+      # 12. VALIDAR INTEGRIDAD DEL MODELO
       # ============================================
 
       - name: Verificar integridad SHA-256
@@ -169,7 +204,7 @@ jobs:
           PY
 
       # ============================================
-      # 12. VERSIONAMIENTO DE ARTEFACTOS
+      # 13. VERSIONAMIENTO DE ARTEFACTOS
       # ============================================
 
       - name: Guardar modelo y metricas
@@ -196,7 +231,7 @@ jobs:
           if-no-files-found: error
 
       # ============================================
-      # 13. CONSTRUCCION DOCKER
+      # 14. CONSTRUCCION DOCKER
       # ============================================
 
       - name: Construir imagen del backend
@@ -209,7 +244,7 @@ jobs:
             backend/
 
       # ============================================
-      # 14. VALIDACION DEL CONTENEDOR
+      # 15. VALIDACION DEL CONTENEDOR
       # ============================================
 
       - name: Ejecutar contenedor de prueba
@@ -252,7 +287,7 @@ jobs:
           test "$LOCAL_HASH" = "$DOCKER_HASH"
 
       # ============================================
-      # 15. CONFIGURAR PUBLICACION EN GHCR
+      # 16. CONFIGURAR PUBLICACION EN GHCR
       # ============================================
 
       - name: Configurar nombre de imagen
@@ -266,7 +301,7 @@ jobs:
           echo "Version de imagen: $GITHUB_SHA"
 
       # ============================================
-      # 16. AUTENTICACION EN GHCR
+      # 17. AUTENTICACION EN GHCR
       # ============================================
 
       - name: Autenticar en GitHub Container Registry
@@ -279,7 +314,7 @@ jobs:
             --password-stdin
 
       # ============================================
-      # 17. PUBLICAR IMAGEN VERSIONADA
+      # 18. PUBLICAR IMAGEN VERSIONADA
       # ============================================
 
       - name: Publicar imagen versionada
@@ -295,10 +330,11 @@ jobs:
           echo "$IMAGE:$GITHUB_SHA"
 
       # ============================================
-      # 18. OBTENER DIGEST DE LA IMAGEN
+      # 19. OBTENER DIGEST DE LA IMAGEN
       # ============================================
 
       - name: Obtener digest de imagen publicada
+        id: image-digest
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           IMAGE_REF=$(docker image inspect \
@@ -319,10 +355,12 @@ jobs:
 
           echo "IMAGE_REF=$IMAGE_REF" >> "$GITHUB_ENV"
 
+          echo "image_ref=$IMAGE_REF" >> "$GITHUB_OUTPUT"
+
           echo "Referencia de despliegue generada correctamente"
 
       # ============================================
-      # 19. GENERAR METADATOS DEL DESPLIEGUE
+      # 20. GENERAR METADATOS DEL DESPLIEGUE
       # ============================================
 
       - name: Generar metadatos de la imagen
@@ -362,7 +400,7 @@ jobs:
           PY
 
       # ============================================
-      # 20. GUARDAR ARTEFACTOS DE DESPLIEGUE
+      # 21. GUARDAR ARTEFACTOS DE DESPLIEGUE
       # ============================================
 
       - name: Guardar referencia de despliegue
@@ -375,7 +413,7 @@ jobs:
           if-no-files-found: error
 
       # ============================================
-      # 21. RESUMEN DE PUBLICACION
+      # 22. RESUMEN DE PUBLICACION
       # ============================================
 
       - name: Generar resumen de publicacion
@@ -404,7 +442,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ============================================
-      # 22. LIMPIEZA
+      # 23. LIMPIEZA
       # ============================================
 
       - name: Consultar logs del contenedor
@@ -421,3 +459,275 @@ jobs:
         if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           docker logout ghcr.io
+
+  # ==================================================
+  # 24. ENTREGA CONTINUA MEDIANTE GITOPS
+  # ==================================================
+
+  gitops:
+
+    name: Actualizar estado deseado GitOps
+
+    needs:
+      - continuous-integration
+
+    if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 10
+
+    permissions:
+      contents: write
+
+    env:
+      IMAGE_REF: ${{ needs.continuous-integration.outputs.image_ref }}
+
+    steps:
+
+      # ============================================
+      # 25. DESCARGAR REPOSITORIO
+      # ============================================
+
+      - name: Descargar configuracion GitOps
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      # ============================================
+      # 26. VALIDAR VERSION DEL CODIGO
+      # ============================================
+
+      - name: Verificar que la version sigue vigente
+        run: |
+          git fetch origin main
+
+          CURRENT_SHA=$(git rev-parse origin/main)
+
+          echo "Commit del pipeline: $GITHUB_SHA"
+          echo "Commit actual de main: $CURRENT_SHA"
+
+          if [ "$CURRENT_SHA" != "$GITHUB_SHA" ]; then
+            echo "Existe una version posterior en main."
+            echo "Se cancela la promocion de esta imagen."
+            exit 1
+          fi
+
+      # ============================================
+      # 27. RECUPERAR METADATOS
+      # ============================================
+
+      - name: Descargar artefacto de despliegue
+        uses: actions/download-artifact@v4
+        with:
+          name: release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release/
+
+      # ============================================
+      # 28. ACTUALIZAR DIGEST GITOPS
+      # ============================================
+
+      - name: Actualizar imagen del estado deseado
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          image = os.environ["IMAGE_REF"]
+
+          expected_repository = (
+              "ghcr.io/"
+              + os.environ["GITHUB_REPOSITORY"].lower()
+              + "-backend"
+          )
+
+          pattern = (
+              re.escape(expected_repository)
+              + r"@sha256:[a-f0-9]{64}"
+          )
+
+          if not re.fullmatch(pattern, image):
+              raise SystemExit("Referencia de imagen invalida")
+
+          compose = Path("deploy/docker-compose.gitops.yml")
+
+          content = compose.read_text()
+
+          expression = (
+              r"(?m)^([ \t]*image:[ \t]*)"
+              + pattern
+              + r"[ \t]*$"
+          )
+
+          updated, count = re.subn(
+              expression,
+              lambda match: match.group(1) + image,
+              content
+          )
+
+          if count != 1:
+              raise SystemExit(
+                  f"Se esperaba una referencia de imagen, "
+                  f"se encontraron {count}"
+              )
+
+          release = json.loads(
+              Path("release/release.json").read_text()
+          )
+
+          if release["imagen_referencia"] != image:
+              raise SystemExit("Los metadatos no coinciden")
+
+          if release["git_commit"] != os.environ["GITHUB_SHA"]:
+              raise SystemExit("Commit de origen incorrecto")
+
+          compose.write_text(updated)
+
+          Path("deploy/release.json").write_text(
+              json.dumps(
+                  release,
+                  indent=4,
+                  ensure_ascii=False
+              ) + "\n"
+          )
+
+          print("Estado deseado actualizado:")
+          print(image)
+          PY
+
+      # ============================================
+      # 29. VALIDAR CONFIGURACION ACTUALIZADA
+      # ============================================
+
+      - name: Validar Docker Compose GitOps
+        run: |
+          docker compose \
+            -f docker-compose.yml \
+            -f deploy/docker-compose.gitops.yml \
+            config --quiet
+
+          docker compose \
+            -f docker-compose.yml \
+            -f deploy/docker-compose.gitops.yml \
+            config --format json > compose-validado.json
+
+          python3 - <<'PY'
+          import json
+          import os
+
+          with open("compose-validado.json") as file:
+              config = json.load(file)
+
+          backend = config["services"]["backend"]
+
+          if backend["image"] != os.environ["IMAGE_REF"]:
+              raise SystemExit("Imagen GitOps incorrecta")
+
+          if backend.get("build"):
+              raise SystemExit("El backend no debe reconstruirse")
+
+          print("Configuracion declarativa: CORRECTA")
+          print("Imagen aprobada:", backend["image"])
+          PY
+
+      # ============================================
+      # 30. REGISTRAR CAMBIOS
+      # ============================================
+
+      - name: Mostrar cambios del estado deseado
+        run: |
+          git diff -- deploy/docker-compose.gitops.yml
+
+          cat deploy/release.json
+
+      # ============================================
+      # 31. COMMIT AUTOMATICO GITOPS
+      # ============================================
+
+      - name: Publicar estado deseado en GitHub
+        run: |
+          git config user.name "github-actions[bot]"
+
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add \
+            deploy/docker-compose.gitops.yml \
+            deploy/release.json
+
+          if git diff --cached --quiet; then
+            echo "El estado deseado ya esta actualizado"
+          else
+            git commit \
+              -m "chore(gitops): actualizar imagen del backend [skip ci]"
+
+            git push origin HEAD:main
+          fi
+
+          echo "GITOPS_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      # ============================================
+      # 32. GUARDAR EVIDENCIA GITOPS
+      # ============================================
+
+      - name: Generar evidencia de actualizacion
+        run: |
+          mkdir -p gitops-evidence
+
+          cp deploy/docker-compose.gitops.yml \
+            gitops-evidence/docker-compose.gitops.yml
+
+          cp deploy/release.json \
+            gitops-evidence/release.json
+
+          cp compose-validado.json \
+            gitops-evidence/compose-validado.json
+
+          git log -1 --format=fuller \
+            > gitops-evidence/git-commit.txt
+
+          printf '%s\n' "$IMAGE_REF" \
+            > gitops-evidence/image.txt
+
+      - name: Publicar evidencia GitOps
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitops-${{ github.run_id }}-${{ github.run_attempt }}
+          path: gitops-evidence/
+          retention-days: 30
+          if-no-files-found: error
+
+      # ============================================
+      # 33. RESUMEN FINAL GITOPS
+      # ============================================
+
+      - name: Generar resumen de entrega continua
+        run: |
+          {
+            echo "## GanadoSalud AI - Entrega continua GitOps"
+            echo ""
+            echo "| Indicador | Resultado |"
+            echo "|---|---|"
+            echo "| Integracion continua | Aprobada |"
+            echo "| Entrenamiento MLOps | Completado |"
+            echo "| Publicacion GHCR | Completada |"
+            echo "| Estado deseado | Actualizado |"
+            echo "| Configuracion declarativa | Validada |"
+            echo "| Commit del codigo | $GITHUB_SHA |"
+            echo "| Commit GitOps | $GITOPS_COMMIT |"
+            echo "| Destino | GitHub Codespaces |"
+            echo "| Despliegue remoto | Pendiente de reconciliacion |"
+            echo ""
+            echo "### Imagen aprobada"
+            echo ""
+            echo '```text'
+            echo "$IMAGE_REF"
+            echo '```'
+            echo ""
+            echo "El reconciliador consultara GitHub y aplicara"
+            echo "el estado deseado cuando Codespaces este activo."
+          } >> "$GITHUB_STEP_SUMMARY"

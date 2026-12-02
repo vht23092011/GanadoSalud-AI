@@ -1,0 +1,102 @@
+services:
+
+  # ==================================================
+  # 1. BACKEND - IMAGEN VERSIONADA DESDE GHCR
+  # ==================================================
+  backend:
+    build: !reset null
+
+    image: ghcr.io/vht23092011/ganadosalud-ai-backend@sha256:4951be5e369f7e5b4011bb48c0bd6761cddea8158e251d71bc5b725beed399b3
+
+    platform: linux/amd64
+
+    pull_policy: missing
+
+    ports: !override
+      - "127.0.0.1:8000:8000"
+
+    environment:
+      SIMULAR_LATENCIA: "false"
+      SIMULAR_ERROR_500: "false"
+      MLFLOW_TRACKING_URI: "http://mlflow:5000"
+      MLFLOW_REGISTRY_URI: "http://mlflow:5000"
+
+    restart: unless-stopped
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+
+    labels:
+      proyecto: "GanadoSalud AI"
+      gestion: "GitOps"
+      entorno: "Codespaces"
+
+  # ==================================================
+  # 2. FRONTEND - REACT Y NGINX
+  # ==================================================
+  frontend:
+    ports: !override
+      - "3000:80"
+
+    depends_on:
+      backend:
+        condition: service_healthy
+
+    restart: unless-stopped
+
+  # ==================================================
+  # 3. PROMETHEUS
+  # ==================================================
+  prometheus:
+    ports: !override
+      - "127.0.0.1:9090:9090"
+
+    restart: unless-stopped
+
+  # ==================================================
+  # 4. GRAFANA
+  # ==================================================
+  grafana:
+    ports: !override
+      - "127.0.0.1:3001:3000"
+
+    restart: unless-stopped
+
+  # ==================================================
+  # 5. ALERTMANAGER
+  # ==================================================
+  alertmanager:
+    ports: !override
+      - "127.0.0.1:9093:9093"
+
+    restart: unless-stopped
+
+  # ==================================================
+  # 6. MLFLOW
+  # ==================================================
+  mlflow:
+    ports: !override
+      - "127.0.0.1:5001:5000"
+
+    restart: unless-stopped
+
+  # ==================================================
+  # 7. AUTO RECOVERY
+  # ==================================================
+  auto_recovery:
+    profiles:
+      - recuperacion
+
+    environment:
+      HEALTH_URL: "http://backend:8000/health"
+      COMPOSE_PROJECT_NAME: "ganadosaludai"
+
+    restart: "no"
