@@ -57,3 +57,19 @@ Navegador → Nginx/React (puerto 3000) → proxy `/api` → FastAPI (puerto 800
 - `Animal_ID` se utiliza para identificar la respuesta, no para entrenar.
 - El modelo usa división estratificada 80/20 con semilla 42; la métrica de test no implica utilidad clínica.
 - `joblib` deserializa código: cargar únicamente artefactos propios o de confianza.
+
+cat >> README.md <<'EOF'
+
+## Versionamiento automatizado de modelos
+
+GanadoSalud AI integra MLOps y GitOps mediante GitHub Actions,
+Docker, MLflow y GitHub Codespaces.
+
+Cada entrenamiento aprobado genera artefactos versionados,
+una imagen Docker inmutable y una referencia declarativa
+de despliegue.
+
+El reconciliador GitOps sincroniza automáticamente los
+experimentos con MLflow, conserva las versiones anteriores
+y evita registros duplicados.
+
